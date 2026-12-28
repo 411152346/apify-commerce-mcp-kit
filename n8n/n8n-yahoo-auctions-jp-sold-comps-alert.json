@@ -1,0 +1,200 @@
+{
+  "name": "Yahoo! Auctions Japan Sold-Comps Deal Sniper (ヤフオク相場アラート)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 2
+            }
+          ]
+        }
+      },
+      "id": "b1c2d3e4-0001-4000-8000-000000000001",
+      "name": "Every 2 Hours Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "jp-kw",
+              "name": "searchKeywords",
+              "value": "={{ [\"seiko vintage\", \"ポケモンカード リザードン\"] }}",
+              "type": "array"
+            },
+            {
+              "id": "discount-pct",
+              "name": "minDiscountPct",
+              "value": 30,
+              "type": "number"
+            },
+            {
+              "id": "actor-slug",
+              "name": "apifyActorSlug",
+              "value": "safeagent-labs~yahoo-auctions-japan-scraper",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "id": "b1c2d3e4-0002-4000-8000-000000000002",
+      "name": "Set Watchlist & Discount Threshold",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.apify.com/v2/acts/{{ $json.apifyActorSlug }}/run-sync-get-dataset-items",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "memory",
+              "value": "256"
+            },
+            {
+              "name": "timeout",
+              "value": "120"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"searchKeywords\": {{ JSON.stringify($json.searchKeywords) }},\n  \"mode\": \"both\",\n  \"maxItemsPerQuery\": 30,\n  \"sort\": \"end_soon\",\n  \"itemCondition\": \"used\"\n}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "b1c2d3e4-0003-4000-8000-000000000003",
+      "name": "Fetch Active + Sold Comps (Apify)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [700, 300],
+      "notes": "Set HTTP Header Auth credential: Name = Authorization, Value = Bearer <YOUR_APIFY_TOKEN>"
+    },
+    {
+      "parameters": {
+        "jsCode": "const minDiscountPct = $('Set Watchlist & Discount Threshold').first().json.minDiscountPct || 30;\nconst all = $input.all().map(i => i.json);\n\nconst byQuery = new Map();\nfor (const item of all) {\n  if (!item.query || typeof item.priceJpy !== 'number') continue;\n  if (!byQuery.has(item.query)) byQuery.set(item.query, { active: [], sold: [] });\n  const bucket = byQuery.get(item.query);\n  if (item.recordType === 'auction_sold') bucket.sold.push(item);\n  if (item.recordType === 'auction_active') bucket.active.push(item);\n}\n\nfunction median(nums) {\n  if (!nums.length) return null;\n  const s = [...nums].sort((a, b) => a - b);\n  const m = Math.floor(s.length / 2);\n  return s.length % 2 === 0 ? Math.round((s[m - 1] + s[m]) / 2) : s[m];\n}\n\nconst deals = [];\nfor (const [query, bucket] of byQuery.entries()) {\n  const soldMedianJpy = median(bucket.sold.map(x => x.priceJpy));\n  if (!soldMedianJpy) continue;\n\n  for (const active of bucket.active) {\n    const targetPrice = active.buyNowPriceJpy || active.priceJpy;\n    const discountPct = Math.round(((soldMedianJpy - targetPrice) / soldMedianJpy) * 100);\n    if (discountPct >= minDiscountPct && targetPrice >= 500) {\n      deals.push({\n        query,\n        auctionId: active.auctionId,\n        title: active.title,\n        priceJpy: targetPrice,\n        soldMedianJpy,\n        discountPct,\n        bidCount: active.bidCount,\n        conditionEn: active.conditionEn,\n        prefecture: active.prefecture,\n        sellerGoodRating: active.sellerGoodRating,\n        endTime: active.endTime,\n        url: active.url,\n      });\n    }\n  }\n}\n\ndeals.sort((a, b) => b.discountPct - a.discountPct);\nconst topDeals = deals.slice(0, 10);\n\nconst alertText = topDeals.length === 0\n  ? 'No Yahoo! Auctions Japan deals met your discount threshold this cycle.'\n  : [\n      `Yahoo! Auctions Japan Arbitrage Alert (${topDeals.length} underpriced deals >= ${minDiscountPct}% below sold median):`,\n      '',\n      ...topDeals.map((d, i) =>\n        `${i + 1}. [-${d.discountPct}%] ¥${d.priceJpy.toLocaleString()} vs ¥${d.soldMedianJpy.toLocaleString()} sold median | ${d.title}\\n   Condition: ${d.conditionEn || 'N/A'} | Seller: ${d.sellerGoodRating || 'N/A'} | ${d.url}`\n      ),\n    ].join('\\n');\n\nreturn [{ json: { dealCount: topDeals.length, topDeals, alertText } }];"
+      },
+      "id": "b1c2d3e4-0004-4000-8000-000000000004",
+      "name": "Calculate Sold-Comps Spread & Filter Deals",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [940, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [
+            {
+              "value1": "={{ $json.dealCount }}",
+              "operation": "larger",
+              "value2": 0
+            }
+          ]
+        }
+      },
+      "id": "b1c2d3e4-0005-4000-8000-000000000005",
+      "name": "Has Deals?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1160, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.ALERT_WEBHOOK_URL || 'https://hooks.slack.com/services/REPLACE/WITH/WEBHOOK' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: $json.alertText }) }}",
+        "options": {}
+      },
+      "id": "b1c2d3e4-0006-4000-8000-000000000006",
+      "name": "Send Deal Alert Webhook",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1380, 260]
+    }
+  ],
+  "connections": {
+    "Every 2 Hours Trigger": {
+      "main": [
+        [
+          {
+            "node": "Set Watchlist & Discount Threshold",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set Watchlist & Discount Threshold": {
+      "main": [
+        [
+          {
+            "node": "Fetch Active + Sold Comps (Apify)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Active + Sold Comps (Apify)": {
+      "main": [
+        [
+          {
+            "node": "Calculate Sold-Comps Spread & Filter Deals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Calculate Sold-Comps Spread & Filter Deals": {
+      "main": [
+        [
+          {
+            "node": "Has Deals?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Deals?": {
+      "main": [
+        [
+          {
+            "node": "Send Deal Alert Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": [
+    { "name": "apify" },
+    { "name": "yahoo-auctions-japan" },
+    { "name": "ecommerce" },
+    { "name": "arbitrage" }
+  ],
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}
